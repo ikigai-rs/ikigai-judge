@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-judge"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -15,13 +15,10 @@ categories = ["wasm", "text-processing"]
 [dependencies]
 # Async budget reservation locks work on native and browser executors.
 futures = { version = "0.3", default-features = false, features = ["std"] }
-# The released kernel, consumed from crates.io: the same version the hosts use, so a host
-# links exactly one `ikigai-core`. core 0.4.0 (scope opacity, structured denials; the
-# cascade). ⚠ `"0.4.0"` is also a ceiling below 0.5.0.
-ikigai-core = "0.4.0"
-# `html::html_text`, the one HTML escaping implementation, for the `why` page (FND-H). 0.12.0
-# is the line on ikigai-core 0.4, so a host still links one kernel.
-ikigai-fn = "0.12.0"
+# Core 0.5 cascade: 0.5.7 turns clean reuse on by default.
+ikigai-core = "0.5.7"
+# `html::html_text`, the one HTML escaping implementation, for the `why` page (FND-H).
+ikigai-fn = "0.13.0"
 # Reading the stored Turtle atoms back. Both are wasm-clean; in the browser oxrdf's `rand`
 # needs getrandom's JS backend (below), as in ikigai-core's `declare` feature.
 oxrdf = "0.3"
@@ -39,10 +36,8 @@ getrandom = { version = "0.3.4", features = ["wasm_js"] }
 # model, `ikigai-vocab`'s Meta face, and the module recipe (`ikigai-conformance`) as one test.
 # The judge itself links none of them: it reaches each through the kernel by name.
 futures = "0.3"
-# bayes 0.5.0, conformance 0.15.0, fs 0.6.0 and vocab 0.4.0 are their releases on core 0.4.0
-# (scope opacity, structured denials; the cascade); older lines link the old core beside this one.
-ikigai-bayes = "0.5.0"
-ikigai-conformance = "0.15.0"
-ikigai-fs = "0.6.0"
-ikigai-vocab = "0.4.0"
+ikigai-bayes = "0.6.0"
+ikigai-conformance = "0.16.0"
+ikigai-fs = "0.7.0"
+ikigai-vocab = "0.5.7"
 serde_json = "1"
