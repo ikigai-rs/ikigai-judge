@@ -1,8 +1,10 @@
 //! `ikigai-judge`: judgments as resources.
 //!
 //! An item's class for a question is the first recorded or computed verdict that answers, in
-//! order person ▸ mapping ▸ model ▸ stale (the item's previous text's recorded verdict) ▸
-//! bayes (when confident) ▸ the value `pending`. Only what cannot be recomputed is stored (a
+//! order person ▸ mapping ▸ model ▸ bayes (when confident) ▸ the value `pending`. A recorded
+//! verdict answers only for the exact bytes it was given (its digest), while it is neither
+//! retracted by its author nor past its expiry; a verdict on an item's previous text is
+//! history, shown by `why`, and never answers for the edited text. Only what cannot be recomputed is stored (a
 //! model call, a person's correction), as Turtle ATOMS reached through `urn:file:` (a host
 //! mounts ikigai-fs `cacheable_space` over a state root); mapping and bayes are pure, so the
 //! compositions over them are cacheable and hang from the atoms' and the bayes model's golden
@@ -320,8 +322,6 @@ pub enum Producer {
         /// Which classifier, 0 the current.
         generation: usize,
     },
-    /// A recorded verdict (person or model) on the item's PREVIOUS text.
-    Stale,
     /// A bayes score; it answers only when confident.
     Bayes,
 }
@@ -334,7 +334,6 @@ impl Producer {
             Producer::Person { shared: true } => "person-shared",
             Producer::Mapping => "mapping",
             Producer::Model { .. } => "model",
-            Producer::Stale => "stale",
             Producer::Bayes => "bayes",
         }
     }
@@ -349,7 +348,8 @@ pub struct Verdict {
     /// unsure bayes score.
     pub label: Option<String>,
     /// Whether the verdict ANSWERS (a label from a producer that may decide: a bayes score
-    /// only when it is confident).
+    /// only when it is confident; a recorded verdict only while it is neither retracted nor
+    /// expired, its provenance then saying `retracted=` or `expired=`).
     pub answers: bool,
     /// Where it came from: `(key, value)` pairs, the resource first.
     pub provenance: Vec<(String, String)>,
@@ -392,17 +392,16 @@ mod tests {
     }
 
     #[test]
-    fn rank_order_is_person_mapping_model_stale_bayes() {
+    fn rank_order_is_person_mapping_model_bayes() {
         let all = [
             v(Producer::Bayes, Some("e"), true),
-            v(Producer::Stale, Some("d"), true),
             v(Producer::Model { generation: 1 }, Some("c2"), true),
             v(Producer::Model { generation: 0 }, Some("c"), true),
             v(Producer::Mapping, Some("b"), true),
             v(Producer::Person { shared: true }, Some("a2"), true),
             v(Producer::Person { shared: false }, Some("a"), true),
         ];
-        let order = ["a", "a2", "b", "c", "c2", "d", "e"];
+        let order = ["a", "a2", "b", "c", "c2", "e"];
         for (n, want) in order.iter().enumerate() {
             let rest: Vec<Verdict> = all
                 .iter()

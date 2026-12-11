@@ -1,6 +1,7 @@
 # Design: verdict retraction, expiry, and content binding
 
-Status: design proposal, not implemented. The recommendations below are open decisions.
+Status: accepted 2026-12-11 and implemented in 0.5.0 (ledger #4931): the recommended choice
+on each decision below, with the retraction record naming the target's revision.
 
 ## Today's behavior
 

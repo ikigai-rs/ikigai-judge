@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use ikigai_core::{
     ActionSpec, ArgRef, ArgSpec, AsyncFnEndpoint, Denial, Description, EndpointSpace, Error, Exact,
-    FailureClass, Invocation, Iri, ReprType, Representation, Request, Result, UriTemplate, Verb,
+    FailureClass, Invocation, Iri, ReprType, Representation, Request, Result, Time, UriTemplate,
+    Verb,
 };
 use ikigai_fn::html::html_text;
 use serde_json::{json, Value};
 
-use crate::atoms::{self, escape, ModelRecord, Stored};
+use crate::atoms::{self, escape, ModelRecord, RetractionRecord, Stored};
 use crate::{
     decide, digest_hex, disagreements, is_segment, Classifier, Producer, Question, Verdict,
     MAX_ITEMS, MAX_RAW_BYTES, MAX_TEXT_BYTES,
@@ -180,8 +181,8 @@ fn content_spec() -> ArgSpec {
 fn item_spec() -> ArgSpec {
     ArgSpec::new("item")
         .summary(
-            "the item's IRI: the annotation's target, and how a previous text's verdict is \
-             found after an edit (the item's last judged digest)",
+            "the item's IRI: the annotation's target, and how `why` finds the verdicts on \
+             its previous text after an edit (history: they no longer answer)",
         )
         .class(xsd("anyURI"))
         .optional()
@@ -247,6 +248,15 @@ fn answer(face: &str, body: String) -> Representation {
         ReprType::new(face).with_param("charset", "utf-8")
     };
     Representation::new(repr_type, body.into_bytes())
+}
+
+/// Cacheable on the threads, and until `deadline` (milliseconds) when a verdict it read
+/// expires then: the earliest relevant expiry caps the answer's life.
+fn cached(rep: Representation, deadline: Option<u64>) -> Representation {
+    match deadline {
+        Some(at) => rep.cacheable_until(Time::from_millis(at)),
+        None => rep.cacheable(),
+    }
 }
 
 fn bound(name: &str) -> impl Fn(&Invocation<'_>) -> Result<String> + '_ {
@@ -464,12 +474,70 @@ fn classifiers(q: &Question) -> Vec<Classifier> {
         .collect()
 }
 
-fn stored_verdict(q: &Question, producer: Producer, stored: Stored, resource: String) -> Verdict {
+/// One time per evaluation, and the earliest expiry still ahead of it among the verdicts read.
+struct Moment {
+    now: Option<u64>,
+    deadline: Option<u64>,
+}
+
+impl Moment {
+    /// The operational clock: reading it leaves the answer cacheable, and the deadline an
+    /// expiry sets (`cacheable_until`) is what ends that answer's life.
+    fn of(inv: &Invocation<'_>) -> Moment {
+        Moment {
+            now: inv.operational_now().map(|t| t.as_millis()),
+            deadline: None,
+        }
+    }
+
+    /// Whether `at` has passed; a deadline still ahead caps the answer's cache life. With no
+    /// clock the read fails: it cannot say whether the verdict still answers.
+    fn expired(&mut self, at: &str) -> Result<bool> {
+        let at_ms = atoms::millis_of(at).unwrap_or(0);
+        let now = self.now.ok_or_else(|| Error::Unsupported {
+            verb: None,
+            detail: format!(
+                "a verdict expires at {at}, and the host configured no clock to tell whether \
+                 it still answers"
+            ),
+        })?;
+        if now >= at_ms {
+            return Ok(true);
+        }
+        self.deadline = Some(self.deadline.map_or(at_ms, |d| d.min(at_ms)));
+        Ok(false)
+    }
+
+    fn meet(&mut self, deadline: Option<u64>) {
+        if let Some(at) = deadline {
+            self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
+        }
+    }
+}
+
+/// Why a recorded verdict that has a label does not answer, if it does not.
+fn ineligible(v: &Verdict) -> Option<&'static str> {
+    v.provenance.iter().find_map(|(k, _)| match k.as_str() {
+        "retracted" => Some("retracted"),
+        "expired" => Some("expired"),
+        _ => None,
+    })
+}
+
+fn stored_verdict(
+    q: &Question,
+    producer: Producer,
+    stored: Stored,
+    resource: String,
+    retraction: Option<atoms::Retraction>,
+    moment: &mut Moment,
+) -> Result<Verdict> {
     let label = stored
         .concept
         .as_deref()
         .and_then(|c| q.label_of_concept(c))
         .map(|l| l.name.clone());
+    let mut answers = label.is_some();
     let mut provenance = vec![
         ("resource".to_string(), resource),
         ("agent".to_string(), stored.agent),
@@ -478,12 +546,39 @@ fn stored_verdict(q: &Question, producer: Producer, stored: Stored, resource: St
     if let Some(raw) = stored.raw {
         provenance.push(("unparsed".into(), raw));
     }
-    Verdict {
+    if let Some(r) = retraction {
+        provenance.push(("retracted".into(), r.name));
+        provenance.push(("retractedAt".into(), r.created));
+        answers = false;
+    } else if let Some(at) = stored.expires {
+        if moment.expired(&at)? {
+            provenance.push(("expired".into(), at));
+            answers = false;
+        } else {
+            provenance.push(("expires".into(), at));
+        }
+    }
+    Ok(Verdict {
         producer,
-        answers: label.is_some(),
+        answers,
         label,
         provenance,
-    }
+    })
+}
+
+/// The retraction of exactly this revision of the atom at `path`, if one is recorded. The
+/// record's name is read even when it is missing, so writing it cuts this reader.
+async fn retraction_of(
+    inv: &Invocation<'_>,
+    path: &str,
+    atom: &str,
+) -> Result<Option<atoms::Retraction>> {
+    let record = atoms::retraction_path(path);
+    let Some(text) = read_atom(inv, &record).await? else {
+        return Ok(None);
+    };
+    let r = atoms::parse_retraction(&text, &record)?;
+    Ok((r.verdict == path && r.revision == digest_hex(atom.as_bytes())).then_some(r))
 }
 
 /// The recorded verdicts for one digest: the person corridors, then each classifier.
@@ -492,6 +587,7 @@ async fn recorded(
     q: &Question,
     digest: &str,
     who: &str,
+    moment: &mut Moment,
 ) -> Result<Vec<Verdict>> {
     let mut out = Vec::new();
     let mut corridors = Vec::new();
@@ -503,16 +599,22 @@ async fn recorded(
         let path = atoms::person_path(principal, &q.name, digest);
         if let Some(text) = read_atom(inv, &path).await? {
             let name = person_name(&q.name, digest);
-            let stored = atoms::parse_verdict(&text, &name)?;
-            out.push(stored_verdict(q, Producer::Person { shared }, stored, path));
+            let stored = atoms::parse_verdict(&text, &name, digest)?;
+            let retraction = retraction_of(inv, &path, &text).await?;
+            let producer = Producer::Person { shared };
+            out.push(stored_verdict(
+                q, producer, stored, path, retraction, moment,
+            )?);
         }
     }
     for (generation, classifier) in classifiers(q).iter().enumerate() {
         let c = classifier.digest();
         let path = atoms::model_path(&q.name, &c, digest);
         if let Some(text) = read_atom(inv, &path).await? {
-            let stored = atoms::parse_verdict(&text, &model_name(&q.name, &c, digest))?;
-            let mut v = stored_verdict(q, Producer::Model { generation }, stored, path);
+            let stored = atoms::parse_verdict(&text, &model_name(&q.name, &c, digest), digest)?;
+            let retraction = retraction_of(inv, &path, &text).await?;
+            let producer = Producer::Model { generation };
+            let mut v = stored_verdict(q, producer, stored, path, retraction, moment)?;
             v.provenance
                 .push(("model".into(), classifier.model.clone()));
             v.provenance.push(("classifier".into(), c));
@@ -579,17 +681,27 @@ async fn bayes(inv: &Invocation<'_>, q: &Question, content: &str) -> Result<Opti
     }))
 }
 
-/// Everything that exists for an item, unranked, and bayes's clues.
+/// Everything that exists for an item, ranked, and bayes's clues.
 struct Gathered {
     verdicts: Vec<Verdict>,
     clues: Vec<(String, f64)>,
-    /// The previous digest whose verdict answers as stale, if one does.
-    stale_from: Option<String>,
+    /// The verdicts on the item's previous text (each's provenance names its digest first):
+    /// history, shown by `why`, never answering for this text.
+    history: Vec<Verdict>,
+    /// The earliest expiry ahead among the verdicts read: the answer's cache deadline.
+    deadline: Option<u64>,
 }
 
-async fn gather(inv: &Invocation<'_>, q: &Question, item: &Item) -> Result<Gathered> {
+/// What exists for an item. Only `why` asks for `history`: no answer depends on old text.
+async fn gather(
+    inv: &Invocation<'_>,
+    q: &Question,
+    item: &Item,
+    history: bool,
+) -> Result<Gathered> {
     let who = principal(inv, q).to_string();
-    let mut verdicts = recorded(inv, q, &item.digest, &who).await?;
+    let mut moment = Moment::of(inv);
+    let mut verdicts = recorded(inv, q, &item.digest, &who, &mut moment).await?;
     if let (Some(mapping), Some(source)) = (&q.mapping, &item.source) {
         if let Some(label) = mapping(source, &item.target()).filter(|l| q.label(l).is_some()) {
             verdicts.push(Verdict {
@@ -600,36 +712,31 @@ async fn gather(inv: &Invocation<'_>, q: &Question, item: &Item) -> Result<Gathe
             });
         }
     }
-    let mut stale_from = None;
-    if let Some(iri) = &item.item {
-        // The item's last judged digest: the reader's own correction, then the shared one,
-        // then the judge's. A digest equal to the current one is no previous text.
+    let mut earlier = Vec::new();
+    if let (true, Some(iri)) = (history, &item.item) {
+        // The item's last judged digests: the reader's own correction, the shared one, the
+        // judge's. A digest equal to the current one is no previous text.
         let mut lasts = Vec::new();
         if who != q.product {
             lasts.push(atoms::person_last_path(&who, &q.name, iri));
         }
         lasts.push(atoms::person_last_path(&q.product, &q.name, iri));
         lasts.push(atoms::model_last_path(&q.name, iri));
+        let mut seen = Vec::new();
         for path in lasts {
             let Some(text) = read_atom(inv, &path).await? else {
                 continue;
             };
             let previous = atoms::parse_last(&text, &path)?;
-            if previous == item.digest {
+            if previous == item.digest || seen.contains(&previous) {
                 continue;
             }
-            let old = recorded(inv, q, &previous, &who).await?;
-            if let Some(v) = decide(&old) {
-                let mut v = v.clone();
-                v.provenance
-                    .insert(0, ("staleFrom".into(), previous.clone()));
-                v.provenance
-                    .insert(1, ("was".into(), v.producer.name().into()));
-                v.producer = Producer::Stale;
-                verdicts.push(v);
-                stale_from = Some(previous);
-                break;
+            for mut v in recorded(inv, q, &previous, &who, &mut moment).await? {
+                v.provenance.insert(0, ("digest".into(), previous.clone()));
+                v.answers = false;
+                earlier.push(v);
             }
+            seen.push(previous);
         }
     }
     let mut clues = Vec::new();
@@ -641,7 +748,8 @@ async fn gather(inv: &Invocation<'_>, q: &Question, item: &Item) -> Result<Gathe
     Ok(Gathered {
         verdicts,
         clues,
-        stale_from,
+        history: earlier,
+        deadline: moment.deadline,
     })
 }
 
@@ -931,22 +1039,27 @@ fn model_door(q: Arc<Question>) -> AsyncFnEndpoint {
     let d = describe(
         &format!("judge-{n}-model"),
         &format!("A recorded model verdict for `{n}`"),
-        "The model verdict atom (Turtle, an oa:Annotation) recorded for a classifier and a \
-         text digest; NotFound until the judge writes it. Cacheable on the atom's thread.",
+        "Source: the model verdict atom (Turtle, an oa:Annotation) recorded for a classifier \
+         and a text digest; NotFound until the judge writes it. Cacheable on the atom's thread. \
+         Delete: the judge's retraction of that verdict, recorded beside it; the verdict stops \
+         answering, stays visible in `why`, and is never paid for again.",
         Verb::Source,
         Some(read_cap(&n)),
-        vec![
-            binding("classifier", "the classifier's bare-hex digest"),
-            binding("digest", "the text's bare-hex digest"),
-        ],
+        model_bindings(),
         &[TURTLE],
-    );
+    )
+    .action(retract_action(judge_cap(&n), model_bindings()));
     AsyncFnEndpoint::new(format!("judge-{n}-model"), move |inv| {
         let q = q.clone();
         Box::pin(async move {
             let c = hex_binding(inv, "classifier")?;
             let digest = hex_binding(inv, "digest")?;
             let path = atoms::model_path(&q.name, &c, &digest);
+            let name = model_name(&q.name, &c, &digest);
+            if inv.request.verb == Verb::Delete {
+                // The judge's own authority: the kernel checked its capability.
+                return retract(inv, &q, &path, &name, &digest, "judge", None).await;
+            }
             match read_atom(inv, &path).await? {
                 Some(text) => Ok(answer(TURTLE, text).cacheable()),
                 None => Err(Error::NotFound(model_name(&q.name, &c, &digest))),
@@ -956,23 +1069,107 @@ fn model_door(q: Arc<Question>) -> AsyncFnEndpoint {
     .with_description(d)
 }
 
+fn model_bindings() -> Vec<ArgSpec> {
+    vec![
+        binding("classifier", "the classifier's bare-hex digest"),
+        binding("digest", "the text's bare-hex digest"),
+    ]
+}
+
+fn retract_action(cap: String, bindings: Vec<ArgSpec>) -> ActionSpec {
+    let mut spec = ActionSpec::new(Verb::Delete)
+        .summary("retract the verdict: its author's record beside it; it stops answering")
+        .requires(cap)
+        .output(TEXT)
+        .fails(FailureClass::Permanent)
+        .fails(FailureClass::Unknown);
+    for b in bindings {
+        spec = spec.input(b);
+    }
+    spec
+}
+
+/// Record the retraction of the verdict atom at `path`, as it stands now (its revision).
+/// `author`, when given, must be the atom's `dcterms:creator`: only the same authority
+/// retracts. Retracting a retracted revision again changes nothing.
+async fn retract(
+    inv: &Invocation<'_>,
+    q: &Question,
+    path: &str,
+    name: &str,
+    digest: &str,
+    authority: &str,
+    author: Option<&str>,
+) -> Result<Representation> {
+    let Some(text) = read_atom(inv, path).await? else {
+        return Err(Error::NotFound(name.to_string()));
+    };
+    let stored = atoms::parse_verdict(&text, name, digest)?;
+    if let Some(who) = author {
+        if stored.agent != who {
+            return Err(Error::Denied(
+                format!(
+                    "only the verdict's author, {}, can retract it; {who} is not its author",
+                    stored.agent
+                )
+                .into(),
+            ));
+        }
+    }
+    let revision = digest_hex(text.as_bytes());
+    let record = atoms::retraction_name(&q.name, authority, digest, &revision);
+    if retraction_of(inv, path, &text).await?.is_none() {
+        let (_, created) = now(inv)?;
+        let by = author.map_or_else(|| iri("judge", &q.name), String::from);
+        let body = atoms::retraction_turtle(&RetractionRecord {
+            name: &record,
+            verdict: path,
+            revision: &revision,
+            digest,
+            by: &by,
+            created: &created,
+        });
+        write_atom(inv, &atoms::retraction_path(path), &body).await?;
+    }
+    Ok(answer(TEXT, format!("retracted {name}; record {record}\n")))
+}
+
 fn person_door(q: Arc<Question>) -> AsyncFnEndpoint {
     let n = q.name.clone();
     let d = describe(
         &format!("judge-{n}-person"),
         &format!("A person's correction for `{n}`, in the caller's corridor"),
-        "The latest correction (Turtle, an oa:Annotation with its principal and time) in the \
-         CALLER's own corridor; a caller naming no principal reads the shared (product) view. \
-         NotFound until written. Cacheable on the atom's thread.",
+        "Source: the latest correction (Turtle, an oa:Annotation with its principal and \
+         time) in the CALLER's own corridor; a caller naming no principal reads the shared \
+         (product) view. NotFound until written. Cacheable on the atom's thread. Delete: its \
+         author's retraction of the correction as it stands (a curator's, of the shared one), \
+         recorded beside it; it stops answering. Only the correction's author may retract it \
+         (Denied otherwise); a later correction is not retracted.",
         Verb::Source,
         Some(read_cap(&n)),
         vec![binding("digest", "the text's bare-hex digest")],
         &[TURTLE],
-    );
+    )
+    .action(retract_action(
+        correct_cap(&n),
+        vec![binding("digest", "the text's bare-hex digest")],
+    ));
     AsyncFnEndpoint::new(format!("judge-{n}-person"), move |inv| {
         let q = q.clone();
         Box::pin(async move {
             let digest = hex_binding(inv, "digest")?;
+            if inv.request.verb == Verb::Delete {
+                let who = principal(inv, &q).to_string();
+                let corridor = if q.is_curator(&who) {
+                    q.product.clone()
+                } else {
+                    who.clone()
+                };
+                let path = atoms::person_path(&corridor, &q.name, &digest);
+                let name = person_name(&q.name, &digest);
+                let authority = format!("person-{}", atoms::principal_key(&corridor));
+                return retract(inv, &q, &path, &name, &digest, &authority, Some(&who)).await;
+            }
             let path = atoms::person_path(principal(inv, &q), &q.name, &digest);
             match read_atom(inv, &path).await? {
                 Some(text) => Ok(answer(TURTLE, text).cacheable()),
@@ -1053,9 +1250,11 @@ fn class_door(q: Arc<Question>) -> AsyncFnEndpoint {
         &format!("judge-{n}-class"),
         &format!("An item's class for `{n}`"),
         "The first verdict that answers: person (the caller's corridor, then the shared view) \
-         ▸ mapping ▸ model (the current classifier, then previous ones) ▸ the previous text's \
-         recorded verdict, marked stale ▸ bayes when confident ▸ the value `pending`. A READ: \
-         it never writes. Cacheable on the atoms' and the bayes model's threads.",
+         ▸ mapping ▸ model (the current classifier, then previous ones) ▸ bayes when confident \
+         ▸ the value `pending`. A recorded verdict answers only for the text it was given, \
+         while it is neither retracted nor expired: an edited item reads `pending` until it is \
+         judged again. A READ: it never writes. Cacheable on the atoms' and the bayes model's \
+         threads, and until the earliest expiry of a verdict it read.",
         Verb::Source,
         Some(read_cap(&n)),
         inputs,
@@ -1067,30 +1266,23 @@ fn class_door(q: Arc<Question>) -> AsyncFnEndpoint {
             let q = resolve_question(inv, &q).await?;
             let face = face(inv, &PLAIN_FACES)?;
             let item = item_of(inv, false)?;
-            let g = gather(inv, &q, &item).await?;
+            let g = gather(inv, &q, &item, false).await?;
             let (class, by) = class_of(&g);
-            let stale = by.is_some_and(|v| v.producer == Producer::Stale);
             let body = if face == JSON {
                 json!({
                     "class": class,
                     "digest": item.digest,
                     "producer": by.map(|v| v.producer.name()),
                     "question": q.name,
-                    "stale": stale,
-                    "staleFrom": if stale { g.stale_from.clone() } else { None },
                 })
                 .to_string()
             } else {
                 match by {
-                    Some(_) if stale => format!(
-                        "{class} stale {}\n",
-                        g.stale_from.as_deref().unwrap_or_default()
-                    ),
                     Some(v) => format!("{class} {}\n", v.producer.name()),
                     None => "pending\n".to_string(),
                 }
             };
-            Ok(answer(face, body).cacheable())
+            Ok(cached(answer(face, body), g.deadline))
         })
     })
     .with_description(d)
@@ -1108,7 +1300,9 @@ fn why_door(q: Arc<Question>) -> AsyncFnEndpoint {
         &format!("judge-{n}-why"),
         &format!("Why an item has its class for `{n}`"),
         "Every verdict that exists for the item, ranked, each with its provenance, which one \
-         decided (or `pending`), whether it is stale, bayes's strongest clues, and, while no \
+         decided (or `pending`), why a recorded verdict does not answer (retracted, expired), \
+         the verdicts on the item's previous text as history, bayes's strongest clues, and, \
+         while no \
          verdict of the current classifier is recorded, its reserved model call: failed (when, \
          the error, whether charged, when the judge may retry), cleared by a curator, or \
          reserved with no outcome recorded. Faces: text, Turtle (skolemized), HTML, JSON. \
@@ -1124,7 +1318,7 @@ fn why_door(q: Arc<Question>) -> AsyncFnEndpoint {
             let q = resolve_question(inv, &q).await?;
             let face = face(inv, &WHY_FACES)?;
             let item = item_of(inv, false)?;
-            let g = gather(inv, &q, &item).await?;
+            let g = gather(inv, &q, &item, true).await?;
             let call = open_call(inv, &q, &g, &item.digest).await?;
             let call = call.as_ref();
             let (class, by) = class_of(&g);
@@ -1136,13 +1330,14 @@ fn why_door(q: Arc<Question>) -> AsyncFnEndpoint {
                     "modelCall": call.map(Call::json),
                     "producer": by.map(|v| v.producer.name()),
                     "verdicts": g.verdicts.iter().map(verdict_json).collect::<Vec<_>>(),
+                    "history": g.history.iter().map(verdict_json).collect::<Vec<_>>(),
                 })
                 .to_string(),
                 TURTLE => why_turtle(&q, &item, &g, class, call),
                 HTML => why_html(&item, &g, class, call),
                 _ => why_text(&item, &g, class, call),
             };
-            Ok(answer(face, body).cacheable())
+            Ok(cached(answer(face, body), g.deadline))
         })
     })
     .with_description(d)
@@ -1151,14 +1346,6 @@ fn why_door(q: Arc<Question>) -> AsyncFnEndpoint {
 fn why_text(item: &Item, g: &Gathered, class: &str, call: Option<&Call>) -> String {
     let deciding = decide(&g.verdicts);
     let mut out = format!("class {class}\ndigest {}\n", item.digest);
-    if let Some(from) = deciding
-        .filter(|v| v.producer == Producer::Stale)
-        .and(g.stale_from.as_ref())
-    {
-        out.push_str(&format!(
-            "stale: the text changed; this is the verdict on {from}, queued for re-judging\n"
-        ));
-    }
     if let Some(call) = call {
         out.push_str(&format!(
             "{}; reservation {}\n",
@@ -1181,15 +1368,30 @@ fn why_text(item: &Item, g: &Gathered, class: &str, call: Option<&Call>) -> Stri
             provenance_text(v)
         ));
     }
+    if !g.history.is_empty() {
+        out.push_str(&format!("{HISTORY}\n"));
+        for v in &g.history {
+            out.push_str(&format!(
+                "earlier {} {} {}\n",
+                v.producer.name(),
+                v.label.as_deref().unwrap_or("-"),
+                provenance_text(v)
+            ));
+        }
+    }
     for (token, p) in &g.clues {
         out.push_str(&format!("clue {p:.6} {token}\n"));
     }
     out
 }
 
+/// The sentence before the verdicts on an item's previous text.
+const HISTORY: &str =
+    "history: the text changed; verdicts on its earlier text no longer answer for it";
+
 /// The `why` page. Every value from a verdict, a token or a call is escaped with
 /// `ikigai_fn::html::html_text`, the one escaping implementation (the field guide's FND-H);
-/// the digests, the stale digest and the reservation name are hex or IRIs this module wrote,
+/// the digests and the reservation name are hex or IRIs this module wrote,
 /// escaped anyway so the page needs no argument about which values are safe.
 fn why_html(item: &Item, g: &Gathered, class: &str, call: Option<&Call>) -> String {
     let deciding = decide(&g.verdicts);
@@ -1201,15 +1403,6 @@ fn why_html(item: &Item, g: &Gathered, class: &str, call: Option<&Call>) -> Stri
         html_text(&item.digest),
         c = html_text(class)
     );
-    if let Some(from) = deciding
-        .filter(|v| v.producer == Producer::Stale)
-        .and(g.stale_from.as_ref())
-    {
-        out.push_str(&format!(
-            "<p>stale: the verdict on <code>{}</code>, queued for re-judging</p>\n",
-            html_text(from)
-        ));
-    }
     if let Some(call) = call {
         out.push_str(&format!(
             "<p>{}; reservation <code>{}</code></p>\n",
@@ -1233,6 +1426,21 @@ fn why_html(item: &Item, g: &Gathered, class: &str, call: Option<&Call>) -> Stri
         ));
     }
     out.push_str("</ol>\n");
+    if !g.history.is_empty() {
+        out.push_str(&format!(
+            "<h2>Verdicts on earlier text</h2>\n<p>{}</p>\n<ul>\n",
+            html_text(HISTORY)
+        ));
+        for v in &g.history {
+            out.push_str(&format!(
+                "<li>{} {} <small>{}</small></li>\n",
+                v.producer.name(),
+                html_text(v.label.as_deref().unwrap_or("-")),
+                html_text(&provenance_text(v))
+            ));
+        }
+        out.push_str("</ul>\n");
+    }
     if !g.clues.is_empty() {
         out.push_str("<h2>Clues from bayes</h2>\n<ul>\n");
         for (token, p) in &g.clues {
@@ -1283,6 +1491,19 @@ fn why_turtle(q: &Question, item: &Item, g: &Gathered, class: &str, call: Option
         }
         out.push_str(" .\n");
     }
+    for (n, v) in g.history.iter().enumerate() {
+        out.push_str(&format!(
+            "\n<{me}:earlier:{}> a prov:Entity ;\n  schema:about <{me}> ;\n  \
+             schema:agent \"{}\" ;\n  schema:result {} ;\n  schema:description \"{}\" .\n",
+            n + 1,
+            v.producer.name(),
+            match v.label.as_deref().and_then(|l| q.label(l)) {
+                Some(l) => format!("<{}>", l.concept),
+                None => "\"none\"".into(),
+            },
+            escape(&provenance_text(v)),
+        ));
+    }
     if let Some(call) = call {
         out.push_str(&format!(
             "\n<{me}:call> a prov:Activity ;\n  schema:about <{me}> ;\n  \
@@ -1301,10 +1522,10 @@ fn pending_door(q: Arc<Question>) -> AsyncFnEndpoint {
     let d = describe(
         &format!("judge-{n}-pending"),
         &format!("A source's items that need judging for `{n}`"),
-        "Of the items given (a JSON array, piped), those whose class is `pending`, and those \
-         answered by a STALE verdict (queued for re-judging): one `<digest> <pending|stale|\
-         unparsed|failed|reserved> <item>` line each. An item with an unparsed model verdict \
-         needs a person: the judge never retries it. A `failed` line ends `model call failed, \
+        "Of the items given (a JSON array, piped), those whose class is `pending` (an edited \
+         item among them, until it is judged again): one `<digest> <pending|unparsed|retracted|\
+         failed|reserved> <item>` line each. An item with an unparsed or retracted model \
+         verdict needs a person: the judge never asks again. A `failed` line ends `model call failed, \
          retry at <time>`; a `reserved` line (a call with no outcome recorded) says a curator \
          can clear it. Cacheable like the class.",
         Verb::Source,
@@ -1326,19 +1547,20 @@ fn pending_door(q: Arc<Question>) -> AsyncFnEndpoint {
                 return Err(invalid("source", format!("`{source}` is not a segment")));
             }
             let mut rows = Vec::new();
+            let mut moment = Moment::of(inv);
             for mut item in items_of(inv)? {
                 item.source = Some(source.clone());
-                let g = gather(inv, &q, &item).await?;
-                let mut state = match decide(&g.verdicts) {
-                    Some(v) if v.producer == Producer::Stale => "stale",
-                    Some(_) => continue,
-                    None if g.verdicts.iter().any(|v| {
-                        v.producer == Producer::Model { generation: 0 } && !v.answers
-                    }) =>
-                    {
-                        "unparsed"
-                    }
-                    None => "pending",
+                let g = gather(inv, &q, &item, false).await?;
+                moment.meet(g.deadline);
+                let model = g
+                    .verdicts
+                    .iter()
+                    .find(|v| v.producer == Producer::Model { generation: 0 });
+                let mut state = match (decide(&g.verdicts), model) {
+                    (Some(_), _) => continue,
+                    (None, Some(v)) if ineligible(v) == Some("retracted") => "retracted",
+                    (None, Some(v)) if v.label.is_none() => "unparsed",
+                    (None, _) => "pending",
                 };
                 let mut note = None;
                 if let Some(call) = open_call(inv, &q, &g, &item.digest).await? {
@@ -1349,6 +1571,7 @@ fn pending_door(q: Arc<Question>) -> AsyncFnEndpoint {
                 }
                 rows.push((item.digest.clone(), state, item.target(), note));
             }
+            let deadline = moment.deadline;
             let body = if face == JSON {
                 json!({
                     "pending": rows.iter().map(|(d, s, i, n)| json!({"detail": n, "digest": d, "item": i, "state": s})).collect::<Vec<_>>(),
@@ -1364,7 +1587,7 @@ fn pending_door(q: Arc<Question>) -> AsyncFnEndpoint {
                     })
                     .collect()
             };
-            Ok(answer(face, body).cacheable())
+            Ok(cached(answer(face, body), deadline))
         })
     })
     .with_description(d)
@@ -1376,10 +1599,11 @@ fn disagreements_door(q: Arc<Question>) -> AsyncFnEndpoint {
         &format!("judge-{n}-disagreements"),
         &format!("Where producers disagree for `{n}`: the signal"),
         "Of the items given (a JSON array, piped), every one where the deciding verdict and \
-         another producer disagree (a model against a confident bayes, a stale verdict against \
-         bayes on the new text, a mapping against a model), each with both answers and their \
-         provenance. A correction decides, so it resolves the item and it drops out. \
-         Cacheable on the atoms' and the bayes model's threads.",
+         another producer disagree (a model against a confident bayes, a mapping against a \
+         model), each with both answers and their provenance. A retracted or expired verdict, \
+         or one on an item's earlier text, does not count. A correction decides, so it \
+         resolves the item and it drops out. Cacheable on the atoms' and the bayes model's \
+         threads, and until the earliest expiry of a verdict it read.",
         Verb::Source,
         Some(read_cap(&n)),
         vec![items_spec(), as_spec(&PLAIN_FACES)],
@@ -1391,8 +1615,10 @@ fn disagreements_door(q: Arc<Question>) -> AsyncFnEndpoint {
             let q = resolve_question(inv, &q).await?;
             let face = face(inv, &PLAIN_FACES)?;
             let mut rows = Vec::new();
+            let mut moment = Moment::of(inv);
             for item in items_of(inv)? {
-                let g = gather(inv, &q, &item).await?;
+                let g = gather(inv, &q, &item, false).await?;
+                moment.meet(g.deadline);
                 let Some(deciding) = decide(&g.verdicts) else {
                     continue;
                 };
@@ -1431,7 +1657,7 @@ fn disagreements_door(q: Arc<Question>) -> AsyncFnEndpoint {
                     })
                     .collect()
             };
-            Ok(answer(face, body).cacheable())
+            Ok(cached(answer(face, body), moment.deadline))
         })
     })
     .with_description(d)
@@ -1544,9 +1770,9 @@ fn judge_door(q: Arc<Question>, item_locks: Arc<ReservationLocks>) -> AsyncFnEnd
     let d = describe(
         &format!("judge-{n}-judge"),
         &format!("Judge an item for `{n}` with the pinned model"),
-        "Idempotent: if the item's class is not `pending` (and not stale), answers it and writes \
-         nothing; a model verdict already recorded for the current classifier (even unparsed) \
-         is never asked again. A reserved call that FAILED (the call, its answer or the verdict \
+        "Idempotent: if the item's class is not `pending`, answers it and writes nothing; a \
+         model verdict already recorded for the current classifier (even unparsed or \
+         retracted) is never asked again. A reserved call that FAILED (the call, its answer or the verdict \
          write) is recorded beside its reservation and refused (RetryAfter, saying when) until \
          the question's retry delay has passed; then the judge replaces the reservation under \
          the item's lock and asks once more. A reserved call with no outcome recorded (in \
@@ -1576,7 +1802,7 @@ fn judge_door(q: Arc<Question>, item_locks: Arc<ReservationLocks>) -> AsyncFnEnd
             let classifier = c.digest();
             let item_lock = item_locks.for_key(&classifier, &item.digest);
             let _item_reservation = item_lock.lock().await;
-            let g = gather(inv, &q, &item).await?;
+            let g = gather(inv, &q, &item, false).await?;
             let reply = |change: &str, label: Option<&str>, by: &str| {
                 let body = if face == JSON {
                     json!({"change": change, "class": label.unwrap_or("pending"), "digest": item.digest, "producer": by})
@@ -1586,15 +1812,17 @@ fn judge_door(q: Arc<Question>, item_locks: Arc<ReservationLocks>) -> AsyncFnEnd
                 };
                 answer(face, body)
             };
-            if let Some(v) = decide(&g.verdicts).filter(|v| v.producer != Producer::Stale) {
+            if let Some(v) = decide(&g.verdicts) {
                 return Ok(reply("unchanged", v.label.as_deref(), v.producer.name()));
             }
-            if g
+            // A recorded verdict, even one that no longer answers, is never paid for twice.
+            if let Some(v) = g
                 .verdicts
                 .iter()
-                .any(|v| v.producer == Producer::Model { generation: 0 })
+                .find(|v| v.producer == Producer::Model { generation: 0 })
             {
-                return Ok(reply("unchanged", None, "unparsed"));
+                let why = ineligible(v).unwrap_or("unparsed");
+                return Ok(reply("unchanged", None, why));
             }
             let reservation_path = atoms::reservation_path(&q.name, &classifier, &item.digest);
             let (date, created) = now(inv)?;
@@ -1733,6 +1961,10 @@ fn judge_door(q: Arc<Question>, item_locks: Arc<ReservationLocks>) -> AsyncFnEnd
                 prompt: &prompt_iri,
                 prompt_digest: &c.prompt_digest,
             });
+            // The atom must read back as a verdict on exactly the bytes judged.
+            if let Err(e) = atoms::parse_verdict(&atom, &name, &item.digest) {
+                return Err(fail(true, e).await);
+            }
             let path = atoms::model_path(&q.name, &classifier, &item.digest);
             if let Err(e) = write_atom(inv, &path, &atom).await {
                 return Err(fail(true, e).await);
@@ -1900,7 +2132,14 @@ fn correct_door(q: Arc<Question>) -> AsyncFnEndpoint {
             .class(xsd("string"))
             .one_of(q.labels.iter().map(|l| l.name.clone()))
     };
-    let mut inputs = vec![content_spec(), label_spec, item_spec()];
+    let expires_spec = ArgSpec::new("expires")
+        .summary(
+            "the UTC instant (`YYYY-MM-DDThh:mm:ss.sssZ`, in the future) from which the \
+             correction no longer answers; none: it does not expire",
+        )
+        .class(xsd("dateTime"))
+        .optional();
+    let mut inputs = vec![content_spec(), label_spec, item_spec(), expires_spec];
     inputs.push(as_spec(&PLAIN_FACES));
     let d = describe(
         &format!("judge-{n}-correct"),
@@ -1911,7 +2150,8 @@ fn correct_door(q: Arc<Question>) -> AsyncFnEndpoint {
          principal's own corridor and trains nothing, so one reader cannot move every reader's \
          scores. A curator needs the model's training grant before any writes. The shared verdict \
          can take effect before training completes. A correction outranks every other verdict, \
-         so it resolves a disagreement.",
+         so it resolves a disagreement, while it answers: until its `expires` instant, if it \
+         has one, and unless its author retracts it (Delete on the person verdict).",
         Verb::Sink,
         Some(correct_cap(&n)),
         inputs,
@@ -1942,6 +2182,21 @@ fn correct_door(q: Arc<Question>) -> AsyncFnEndpoint {
             }
             let corridor = if curator { q.product.clone() } else { who.clone() };
             let (_, created) = now(inv)?;
+            let expires = optional_str(inv, "expires")?;
+            if let Some(at) = expires {
+                let ok = atoms::millis_of(at)
+                    .zip(atoms::millis_of(&created))
+                    .is_some_and(|(at, now)| at > now);
+                if !ok {
+                    return Err(invalid(
+                        "expires",
+                        format!(
+                            "`{at}` is not a UTC instant YYYY-MM-DDThh:mm:ss.sssZ after now \
+                             ({created})"
+                        ),
+                    ));
+                }
+            }
             let target = item.target();
             // Hold the corridor's item lock from the atom write through the train, so a
             // later correction's atom and train both land after this one's: the shared
@@ -1955,7 +2210,9 @@ fn correct_door(q: Arc<Question>) -> AsyncFnEndpoint {
                 &item.digest,
                 &created,
                 &who,
+                expires,
             );
+            atoms::parse_verdict(&atom, &person_name(&q.name, &item.digest), &item.digest)?;
             write_atom(inv, &atoms::person_path(&corridor, &q.name, &item.digest), &atom).await?;
             if let Some(it) = &item.item {
                 let path = atoms::person_last_path(&corridor, &q.name, it);
