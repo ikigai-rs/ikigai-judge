@@ -1,5 +1,5 @@
 //! The judge as a host sees it: the ranking (each producer alone and in combination), the
-//! disagreement signal and its resolution, stale verdicts after an edit, per-principal
+//! disagreement signal and its resolution, an edited item (pending, its old verdict history), per-principal
 //! corridors, the budget, unparsed and wrong-model answers (a failed call's retry is
 //! `tests/retry.rs`). A fake `urn:llm` endpoint, never a
 //! real model.
@@ -326,23 +326,30 @@ fn two_principals_corrections_do_not_see_each_other_and_a_reader_trains_nothing(
     );
 }
 
-// --- stale --------------------------------------------------------------------------------
+// --- an edit ------------------------------------------------------------------------------
 
 #[test]
-fn an_edit_answers_the_previous_verdict_marked_stale_then_is_re_judged() {
+fn an_edited_item_reads_pending_with_its_old_verdict_as_history_then_is_re_judged() {
     let h = Host::new();
     let item = ("item", "urn:example:item:42");
     h.judge(HAMMY, &[item]).unwrap();
     let edited = "can we meet on wednesday to review the draft";
     assert_eq!(
         h.class(edited, &[item]),
-        format!(
-            "spam stale {}\n",
-            ikigai_judge::digest_hex(HAMMY.as_bytes())
-        )
+        "pending\n",
+        "a verdict on the old bytes no longer answers for the edited text"
     );
+    let old = ikigai_judge::digest_hex(HAMMY.as_bytes());
     let why = h.text(Verb::Source, &why_iri(edited), &[("content", edited), item]);
-    assert!(why.contains("stale: the text changed"), "{why}");
+    assert!(why.starts_with("class pending\n"), "{why}");
+    assert!(
+        why.contains("history: the text changed; verdicts on its earlier text no longer answer"),
+        "{why}"
+    );
+    assert!(
+        why.contains(&format!("earlier model spam digest={old} ")),
+        "the old verdict stays visible, marked: {why}"
+    );
     let pending = h.text(
         Verb::Source,
         &format!("urn:iki:judge:pending:{Q}:form"),
@@ -352,36 +359,31 @@ fn an_edit_answers_the_previous_verdict_marked_stale_then_is_re_judged() {
         )],
     );
     assert!(
-        pending.contains(" stale urn:example:item:42"),
+        pending.contains(" pending urn:example:item:42"),
         "queued: {pending}"
     );
     assert_eq!(h.fake.calls(), 1, "nothing spent until the judge runs");
 
     h.fake.answer("{\"label\": \"ham\"}");
     let out = String::from_utf8(h.judge(edited, &[item]).unwrap().bytes).unwrap();
-    assert_eq!(out, "judged ham model\n", "a stale class is re-judged");
+    assert_eq!(out, "judged ham model\n", "an edited item is re-judged");
     assert_eq!(h.fake.calls(), 2);
     assert_eq!(h.class(edited, &[item]), "ham model\n");
 }
 
 #[test]
-fn a_stale_verdict_against_bayes_on_the_new_text_is_a_disagreement() {
+fn an_earlier_texts_verdict_is_no_disagreement_with_bayes_on_the_new_text() {
     let h = Host::new();
     let item = ("item", "urn:example:item:9");
     h.fake.answer("{\"label\": \"ham\"}");
     h.judge("first words here", &[item]).unwrap();
     teach_bayes(&h);
     let edited = "cheap pills buy now";
-    assert!(h.class(edited, &[item]).starts_with("ham stale "));
+    assert_eq!(h.class(edited, &[item]), "spam bayes\n");
     let signal = h.disagreements(&json!([{"content": edited, "item": "urn:example:item:9"}]));
-    assert!(signal.contains("deciding stale ham"), "{signal}");
-    assert!(signal.contains("other bayes spam"), "{signal}");
+    assert_eq!(signal, "", "history never counts: {signal}");
 }
 
-// --- the judge's refusals -----------------------------------------------------------------
-
-/// A yielding fake holds the first answer in flight while the other judges arrive.
-/// Different sources must still share the item's reservation, even with a budget of one.
 #[test]
 fn concurrent_judges_of_one_item_ask_the_model_once() {
     for answer in [r#"{"label":"spam"}"#, "no label"] {

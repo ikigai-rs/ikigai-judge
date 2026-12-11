@@ -4,12 +4,14 @@
 //!
 //! ```text
 //! model/{q}/{classifier}/{digest}.ttl      a model verdict, written once (the judge)
+//! model/{q}/{classifier}/{digest}.retraction.ttl  the judge's retraction of that verdict
 //! model/{q}/last/{item}.ttl                the item's last digest the judge judged
 //! model/{q}/spent/{source}/{date}.ttl      model calls spent that day
 //! model/{q}/reserved/{classifier}/{digest}.ttl  a model call reserved before asking
 //! model/{q}/reserved/{classifier}/{digest}.failed.ttl   how that call failed, if it did
 //! model/{q}/reserved/{classifier}/{digest}.cleared.ttl  the curators' clears, appended
 //! person/{principal}/{q}/{digest}.ttl      a person's latest correction (their corridor)
+//! person/{principal}/{q}/{digest}.retraction.ttl  its author's retraction of one revision
 //! person/{principal}/{q}/last/{item}.ttl   the item's last digest that person corrected
 //! ```
 //!
@@ -64,6 +66,21 @@ pub fn spent_path(q: &str, source: &str, date: &str) -> String {
     format!("urn:file:model/{q}/spent/{source}/{date}.ttl")
 }
 
+/// The retraction record beside a verdict atom: the same path, `.retraction.ttl`. A reader
+/// reads it even when it is missing, so writing it cuts every answer that verdict gave.
+pub fn retraction_path(verdict_path: &str) -> String {
+    let stem = verdict_path.strip_suffix(".ttl").unwrap_or(verdict_path);
+    format!("{stem}.retraction.ttl")
+}
+
+/// A retraction's name: `urn:iki:judge:retraction:question:{q}:authority:{a}:digest:{d}:
+/// event:{e}`, its event the revision it retracts (the bare-hex digest of the atom's bytes).
+pub fn retraction_name(q: &str, authority: &str, digest: &str, revision: &str) -> String {
+    format!(
+        "urn:iki:judge:retraction:question:{q}:authority:{authority}:digest:{digest}:event:{revision}"
+    )
+}
+
 pub fn principal_key(principal: &str) -> String {
     digest_hex(principal.as_bytes())
 }
@@ -96,6 +113,8 @@ pub struct Stored {
     pub created: String,
     /// `dcterms:creator` (a person) or `prov:wasAssociatedWith` (a model).
     pub agent: String,
+    /// `judge:expires`: the instant from which the verdict no longer answers, if any.
+    pub expires: Option<String>,
 }
 
 pub struct ModelRecord<'a> {
@@ -139,7 +158,8 @@ pub fn model_turtle(r: &ModelRecord<'_>) -> String {
     )
 }
 
-/// A person verdict: the same annotation shape, its creator the principal.
+/// A person verdict: the same annotation shape, its creator the principal, and, when it was
+/// given one, the instant it stops answering (`judge:expires`).
 pub fn person_turtle(
     name: &str,
     target: &str,
@@ -147,13 +167,52 @@ pub fn person_turtle(
     digest: &str,
     created: &str,
     principal: &str,
+    expires: Option<&str>,
 ) -> String {
+    let expires = expires
+        .map(|at| format!(" ;\n  <{JUDGE}expires> \"{at}\"^^xsd:dateTime"))
+        .unwrap_or_default();
     format!(
         "{PREFIXES}<{name}> a oa:Annotation ;\n  oa:motivatedBy oa:classifying ;\n  \
          oa:hasTarget <{target}> ;\n  oa:hasBody <{concept}> ;\n  \
          dcterms:identifier \"b3:{digest}\" ;\n  \
-         dcterms:created \"{created}\"^^xsd:dateTime ;\n  dcterms:creator <{principal}> .\n"
+         dcterms:created \"{created}\"^^xsd:dateTime ;\n  dcterms:creator <{principal}>{expires} .\n"
     )
+}
+
+/// A retraction record: it names the verdict atom it retracts and that atom's revision (the
+/// digest of its bytes), so a later correction written over the atom is not retracted.
+pub struct RetractionRecord<'a> {
+    pub name: &'a str,
+    pub verdict: &'a str,
+    pub revision: &'a str,
+    pub digest: &'a str,
+    pub by: &'a str,
+    pub created: &'a str,
+}
+
+pub fn retraction_turtle(r: &RetractionRecord<'_>) -> String {
+    format!(
+        "{PREFIXES}<{name}> a prov:Invalidation ;\n  <{JUDGE}retracts> <{verdict}> ;\n  \
+         <{JUDGE}revision> \"b3:{revision}\" ;\n  dcterms:identifier \"b3:{digest}\" ;\n  \
+         dcterms:creator <{by}> ;\n  dcterms:created \"{created}\"^^xsd:dateTime .\n",
+        name = r.name,
+        verdict = r.verdict,
+        revision = r.revision,
+        digest = r.digest,
+        by = r.by,
+        created = r.created,
+    )
+}
+
+/// A retraction as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retraction {
+    pub name: String,
+    pub verdict: String,
+    pub revision: String,
+    pub by: String,
+    pub created: String,
 }
 
 /// The item's last judged (or corrected) digest.
@@ -296,9 +355,27 @@ fn as_text(term: &Term) -> String {
     }
 }
 
-/// Read a verdict atom named `name`.
-pub fn parse_verdict(text: &str, name: &str) -> Result<Stored> {
+/// Read a verdict atom named `name`, stored under the text digest `digest`: its
+/// `dcterms:identifier` must be `b3:{digest}`, or the atom is refused (an atom moved or
+/// edited to answer for other bytes). A `judge:expires` that is not an instant is refused too.
+pub fn parse_verdict(text: &str, name: &str, digest: &str) -> Result<Stored> {
     let ts = triples(text)?;
+    let names = object(&ts, name, &format!("{DCTERMS}identifier")).map(as_text);
+    if names.as_deref() != Some(&format!("b3:{digest}")) {
+        return Err(Error::Endpoint(format!(
+            "the atom for <{name}> names digest {}, not the b3:{digest} it is stored under: \
+             refused",
+            names.as_deref().unwrap_or("(none)")
+        )));
+    }
+    let expires = object(&ts, name, &format!("{JUDGE}expires")).map(as_text);
+    if let Some(at) = &expires {
+        if millis_of(at).is_none() {
+            return Err(Error::Endpoint(format!(
+                "the atom for <{name}> expires at `{at}`, not an instant: refused"
+            )));
+        }
+    }
     let concept = match object(&ts, name, &format!("{OA}hasBody")) {
         Some(Term::NamedNode(n)) => Some(n.as_str().to_string()),
         _ => None,
@@ -321,6 +398,31 @@ pub fn parse_verdict(text: &str, name: &str) -> Result<Stored> {
         raw,
         created,
         agent,
+        expires,
+    })
+}
+
+/// Read the retraction record at `path`: the one subject that `judge:retracts` a verdict.
+pub fn parse_retraction(text: &str, path: &str) -> Result<Retraction> {
+    let ts = triples(text)?;
+    let retracts = format!("{JUDGE}retracts");
+    let (name, verdict) = ts
+        .iter()
+        .find(|(_, p, _)| *p == retracts)
+        .map(|(s, _, o)| (s.clone(), as_text(o)))
+        .ok_or_else(|| Error::Endpoint(format!("the record <{path}> retracts nothing")))?;
+    let text_of = |p: &str| object(&ts, &name, p).map(as_text).unwrap_or_default();
+    let revision = text_of(&format!("{JUDGE}revision"));
+    let revision = revision
+        .strip_prefix("b3:")
+        .ok_or_else(|| Error::Endpoint(format!("the record <{path}> names no revision")))?
+        .to_string();
+    Ok(Retraction {
+        verdict,
+        revision,
+        by: text_of(&format!("{DCTERMS}creator")),
+        created: text_of(&format!("{DCTERMS}created")),
+        name,
     })
 }
 
@@ -526,11 +628,54 @@ mod tests {
                 prompt: "urn:iki:judge:prompt:q",
                 prompt_digest: "p",
             });
-            let back = parse_verdict(&text, name).unwrap();
+            let back = parse_verdict(&text, name, "d").unwrap();
+            assert!(parse_verdict(&text, name, "e").is_err(), "another digest");
             assert_eq!(back.concept.as_deref(), concept);
             assert_eq!(back.raw.as_deref(), raw);
             assert_eq!(back.agent, "urn:llm:fake:ask");
         }
+    }
+
+    #[test]
+    fn person_and_retraction_atoms_read_back() {
+        let t = "2026-10-31T00:00:00.000Z";
+        let text = person_turtle("urn:p", "urn:i", "urn:x:yes", "d", t, "urn:x:a", Some(t));
+        assert_eq!(
+            parse_verdict(&text, "urn:p", "d")
+                .unwrap()
+                .expires
+                .as_deref(),
+            Some(t)
+        );
+        let bad = person_turtle(
+            "urn:p",
+            "urn:i",
+            "urn:x:yes",
+            "d",
+            t,
+            "urn:x:a",
+            Some("soon"),
+        );
+        assert!(
+            parse_verdict(&bad, "urn:p", "d").is_err(),
+            "an expiry that is no instant"
+        );
+        let r = retraction_turtle(&RetractionRecord {
+            name: "urn:r",
+            verdict: "urn:file:v.ttl",
+            revision: "ab",
+            digest: "d",
+            by: "urn:x:a",
+            created: t,
+        });
+        let back = parse_retraction(&r, "urn:file:v.retraction.ttl").unwrap();
+        assert_eq!(back.verdict, "urn:file:v.ttl");
+        assert_eq!(back.revision, "ab");
+        assert_eq!(back.by, "urn:x:a");
+        assert_eq!(
+            retraction_path("urn:file:a/b.ttl"),
+            "urn:file:a/b.retraction.ttl"
+        );
     }
 
     #[test]
