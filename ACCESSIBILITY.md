@@ -18,10 +18,13 @@ a conformance claim. Adapted from the
 All of it is in `src/endpoints.rs`.
 
 - **An item's class** (`urn:iki:judge:class:{q}:{digest}`): one line, the class and the
-  producer that decided (`spam model`, `ham stale <old digest>`, or `pending`); also JSON.
-- **Why** (`urn:iki:judge:why:{q}:{digest}`): the class, the digest, a `stale:` sentence when
-  the verdict is on the item's previous text, every verdict ranked with its producer, label and
-  provenance (`key=value` pairs), bayes's clues, and, while the item has no verdict from the
+  producer that decided (`spam model` or `pending`); also JSON.
+- **Why** (`urn:iki:judge:why:{q}:{digest}`): the class, the digest, every verdict ranked with
+  its producer, label and provenance (`key=value` pairs; a verdict that no longer answers says
+  why in words, `retracted=<record>` or `expired=<instant>`), the verdicts on the item's earlier
+  text after the sentence `history: the text changed; verdicts on its earlier text no longer
+  answer for it` (text face: `earlier <producer> <label> …` lines; page: a list under the
+  heading `Verdicts on earlier text`), bayes's clues, and, while the item has no verdict from the
   current classifier, one sentence on its reserved model call (`model call failed at <time>:
   <kind>: <message>; charged: <yes|unknown>; retry at <time>`, `model call cleared by
   <principal> at <time>; the judge may ask again`, or `model call reserved at <time>, no
@@ -32,18 +35,21 @@ All of it is in `src/endpoints.rs`.
   in a `<p>`, an ordered list of verdicts under the heading `Verdicts, in rank order` with the
   deciding one ending `(decided)`, and a list of clues under `Clues from bayes`, each
   `probability <p> <token>`), Turtle and JSON.
-- **Lists and counts**: `pending` (one `<digest> <pending|stale|unparsed|failed|reserved>
+- **Lists and counts**: `pending` (one `<digest> <pending|unparsed|retracted|failed|reserved>
   <item>` line each; a `failed` line ends `model call failed, retry at <time>`, a `reserved`
   line `model call reserved, no verdict or failure recorded; a curator can clear it`),
   `disagreements`, `spent <n> of <budget>`, the question, prompt and classifier faces, and a
   reservation (`reservation`, `attempt`, `reserved` lines, then the call's sentence or
   `verdict recorded <name>`).
-- **Write outcomes** from `judge`, `correct` and a curator's clear (`cleared attempt <n>; the
+- **Write outcomes** from `judge` (`unchanged pending retracted` for a retracted model
+  verdict), `correct`, a retraction (`retracted <verdict>; record <retraction>`) and a curator's clear (`cleared attempt <n>; the
   judge may ask again`), and **refusals**: an input outside its form (a
   face, a label not in the question, a `source` that is not a segment, a `date` not
   `YYYY-MM-DD`, an `items` array that does not hold), a text past its bound (`refused, not
   truncated`), a digest that is not the text's, a day's budget spent (`the item stays
-  pending`), a model envelope naming another model, no clock configured, an item whose model
+  pending`), an `expires` that is not a UTC instant after now, a retraction by someone who is
+  not the verdict's author, a stored verdict whose digest is not its own (`refused`), a model
+  envelope naming another model, no clock configured, an item whose model
   call failed (refused until its retry time, which the message names, or a curator's clear),
   an item with a reserved model call but no outcome recorded (refused to avoid paying again;
   the message says a curator can clear it), a clear by someone who is not a curator, and a
@@ -62,8 +68,9 @@ any page a host puts the text faces in.
 
 ## The rules that output follows
 
-- The class is a word and comes first on the text faces and the page; an item nothing has judged says
-  `pending`, and a verdict on old text says `stale`.
+- The class is a word and comes first on the text faces and the page; an item nothing has
+  judged, or whose text changed since its verdict, says `pending`. A verdict that does not
+  answer says why in words (`retracted`, `expired`, `history`), never by its position alone.
 - A bound refuses and says so; nothing is cut short. An invalid input is named, with the form it
   takes.
 - The HTML page says its language (`lang="en"`), has a viewport meta, a `<title>`, one
@@ -88,7 +95,8 @@ assistive technology use.
 | Text, Turtle and HTML faces | Pass | `cargo test`, `tests/judge.rs::why_has_text_turtle_and_html_faces`: checks the HTML doctype, the text face's leading `class` and Turtle entity output; not full HTML validation. |
 | HTML language, viewport, landmarks, headings, list order and deciding verdict in words | Pass | `cargo test`, `tests/judge.rs::the_why_page_has_a_language_one_main_a_viewport_headings_and_says_which_verdict_decided`: checks `lang`, viewport, one main and h1, headings, ordered verdict list, one `(decided)` without strong markup, labeled clue probability and the text face's deciding verdict. String assertions do not test reading order in a browser. |
 | Bounds, budget and digest refusals | Pass | `cargo test`, `tests/judge.rs`: `a_text_past_the_bound_is_refused_not_truncated`, `past_the_budget_the_judge_refuses_until_tomorrow_and_the_item_stays_pending`, `a_digest_that_is_not_the_texts_is_refused` and `a_failed_verdict_write_never_pays_for_the_item_again`. Checks these refusals and retry time, not every possible message's clarity. |
-| Producer class lines | Pass | `cargo test`, `tests/judge.rs`: producer tests for pending, person, mapping, model, bayes and stale output, including `nothing_recorded_is_pending` and `an_edit_answers_the_previous_verdict_marked_stale_then_is_re_judged`. Checks expected class text, not comprehension. |
+| Producer class lines | Pass | `cargo test`, `tests/judge.rs`: producer tests for pending, person, mapping, model and bayes output, including `nothing_recorded_is_pending` and `an_edited_item_reads_pending_with_its_old_verdict_as_history_then_is_re_judged` (2026-12-11, ledger #4931). Checks expected class text, not comprehension. |
+| Retracted, expired and history wording (text face and page) | Pass | `cargo test` on 2026-12-11 (ledger #4931), `tests/lifecycle.rs`: `the_judges_retraction_stops_its_verdict_answering_and_cuts_the_cached_class` (`retracted=`, no `(decided)`, `unchanged pending retracted`, the `retracted` pending line), `an_expired_correction_stops_answering_at_its_deadline_and_so_do_compositions` (`expired=`, the `expires` refusal), and `the_why_page_puts_history_under_its_own_heading_and_says_retracted_in_words` (one main and h1, the `Verdicts on earlier text` heading before its list, the history sentence, no style or script). String assertions, not a rendered page or assistive technology. |
 | Failed, cleared and reserved model-call messages and refusals | Pass | `cargo test`, `tests/retry.rs`: `a_failed_call_is_reported_refused_until_its_retry_time_then_judged_once`, `every_why_face_says_the_call_failed`, `a_curator_clear_allows_an_immediate_retry_and_is_logged` and `a_call_with_no_recorded_outcome_waits_for_a_curator`. Checks text, pending lines, HTML/JSON/Turtle failure messages, retry and non-curator refusals; no assistive technology evaluation. |
 | HTML title, escaping, absence of style/script and color | Pass | Source inspection of `src/endpoints.rs::why_html` on 2026-11-12: title and values use `ikigai_fn::html::html_text`, lists have headings, and the function emits no style, script or color. Inspection covers this function, not host pages, rendered contrast or malicious-input testing. |
 | HTML validator | Blocked | No validator was run; no rendered-page validation workflow is configured in this repository. String assertions above are not a validator. |

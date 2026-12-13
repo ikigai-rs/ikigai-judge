@@ -58,6 +58,13 @@ fn walk() -> ikigai_conformance::Report {
         Some(Verb::Delete),
         "a curator's clear takes no content; tests/retry.rs fires it",
     );
+    for part in ["model", "person"] {
+        suite = suite.opt_out(
+            format!("judge-{Q}-{part}"),
+            Some(Verb::Delete),
+            "a retraction takes no content; tests/lifecycle.rs fires it under the narrow grants",
+        );
+    }
     h.judge(text, &[]).unwrap();
     h.correct_as(&ikigai_core::Capability::root(), text, "ham", &[]);
     let classifier = h.text(Verb::Source, &format!("urn:iki:judge:classifier:{Q}"), &[]);
